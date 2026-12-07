@@ -10,7 +10,7 @@
 //   selfIdOf(c)         what a candidate is compared against to keep a note from linking
 //                       to itself (a file basename for headings, the term title for glossary)
 //   fieldsOf(c)         the plugin-specific fields copied onto a match result
-//   accepts(plugin, m)  optional extra veto once a candidate has matched
+//   accepts(plugin, m, token)  optional veto; a single token includes its matched symbols
 //   caseFits(plugin, c, surface)  optional case rule; heading uses it for acronyms
 
 // Ranges that must never be linked, whatever the plugin. `%%` protects both: heading keeps
@@ -63,6 +63,17 @@ const smartCaseFits = (plugin, c, surface) => !plugin.settings.smartCase || !c.c
 
 // The words of a text as regex matches, so a caller has each one's position as well.
 const wordRuns = (text) => [...String(text).matchAll(/[\p{L}\p{Nd}]+/gu)];
+const attachedSign = /[+#]/;
+const hasLeadingDot = (text, start) => text[start - 1] === '.' && text[start - 2] !== '.';
+const edgeLength = ({ prefix = '', suffix = '' }) => prefix.length + suffix.length;
+
+function formEdges(text, runs) {
+  const last = runs[runs.length - 1];
+  const after = last.index + last[0].length;
+  const prefix = hasLeadingDot(text, runs[0].index) ? '.' : '';
+  const suffix = text.slice(after).match(/^[+#]+/)?.[0] || '';
+  return { prefix, suffix };
+}
 
 function createMatcher(config) {
   const { idOf, selfIdOf, fieldsOf } = config;
@@ -113,15 +124,14 @@ function createMatcher(config) {
     //
     // `seps` keeps what the form itself writes between its words, so "1234/1234", "TCP/IP"
     // or "Node.js" match where the text spells them the same way. Spaces and hyphens are
-    // taken between any two words regardless; a separator only the form has is not loosened
-    // into matching any other punctuation.
+    // accepted in place of ordinary separators. Attached signs in C++ Primer are literal.
     formEntry(form) {
       const runs = wordRuns(form);
       if (!runs.length) return null;
       const words = runs.map((m) => ({ raw: m[0], keys: this.keysFor(m[0]) }));
       const seps = runs.slice(1)
         .map((m, k) => form.slice(runs[k].index + runs[k][0].length, m.index));
-      return { words, wordCount: words.length, seps, cs: isAcronymish(form), caseText: form };
+      return { words, wordCount: words.length, seps, ...formEdges(form, runs), cs: isAcronymish(form), caseText: form };
     },
 
     // Every term id whose form matches `text`, `except` one. Runs the same scan as the
@@ -138,8 +148,9 @@ function createMatcher(config) {
       const runs = wordRuns(text);
       if (!runs.length) return [];
       const last = runs[runs.length - 1];
-      const from = runs[0].index;
-      const to = last.index + last[0].length;
+      const { prefix, suffix } = formEdges(text, runs);
+      const from = runs[0].index - prefix.length;
+      const to = last.index + last[0].length + suffix.length;
       const whole = this.findMatches(text, null).filter((m) => m.start === from && m.end === to);
       return idsIn(whole, except);
     },
@@ -166,53 +177,63 @@ function createMatcher(config) {
           for (const c of bucket) { if (!seen.has(c)) { seen.add(c); cands.push(c); } }
         }
 
-        // Does candidate c fit at token i? Multi-word terms must be contiguous with only
-        // spaces/hyphens between — or exactly what the form itself has there — and every
-        // word's keys must overlap.
-        const fits = (c) => {
+        const previousEnd = results[results.length - 1]?.end || 0;
+        const matchAtToken = (c) => {
           const wc = c.wordCount;
-          if (i + wc > tokens.length) return false;
+          if (i + wc > tokens.length) return null;
+          const { prefix = '', suffix = '' } = c;
+          const last = tokens[i + wc - 1];
+          const start = tk.start - prefix.length;
+          const end = last.end + suffix.length;
+          if (start < previousEnd || end > text.length) return null;
+          if (prefix && !hasLeadingDot(text, tk.start)) return null;
+          if (suffix && (!text.startsWith(suffix, last.end) || attachedSign.test(text[end] || ''))) return null;
+
           for (let k = 0; k < wc; k++) {
             const t2 = tokens[i + k];
             const w = c.words[k];
             if (k > 0) {
               const between = text.slice(tokens[i + k - 1].end, t2.start);
-              if (/[^\s-]/.test(between) && between !== (c.seps && c.seps[k - 1])) return false;
+              const separator = c.seps?.[k - 1] || '';
+              if (between !== separator && (/[^\s-]/.test(between) || attachedSign.test(separator))) return null;
             }
-            const t2keys = k === 0 ? t2.keys : this.keysFor(t2.raw);
-            if (!t2keys.some((kk) => w.keys.includes(kk))) return false;
+            if (!t2.keys.some((key) => w.keys.includes(key))) return null;
           }
-          return caseFits(this, c, text.slice(tokens[i].start, tokens[i + wc - 1].end));
+          const display = text.slice(start, end);
+          return caseFits(this, c, display) ? { c, start, end, wc, display } : null;
         };
 
         let matched = null;
         let sorted = null;
         if (cands.length) {
-          sorted = cands.length > 1 ? cands.slice().sort((a, b) => b.wordCount - a.wordCount) : cands;
+          sorted = cands.length > 1 ? cands.sort((a, b) =>
+            b.wordCount - a.wordCount || edgeLength(b) - edgeLength(a)) : cands;
           for (const c of sorted) {
-            if (fits(c)) { matched = { c, start: tokens[i].start, end: tokens[i + c.wordCount - 1].end, wc: c.wordCount }; break; }
+            matched = matchAtToken(c);
+            if (matched) break;
           }
         }
 
         if (matched && selfIdOf(matched.c) !== selfId) {
-          const inProtected = protect && this.overlapsProtected(protect, matched.start, matched.end);
-          if (accepts(this, matched, tk) && !inProtected) {
+          const { start, end, display, wc } = matched;
+          const inProtected = protect && this.overlapsProtected(protect, start, end);
+          const token = wc === 1 && display !== tk.raw ? { ...tk, raw: display, start, end } : tk;
+          if (accepts(this, matched, token) && !inProtected) {
             // The other terms matching the same span, left for the reader to resolve.
             let alts = null;
             if (sorted.length > 1) {
               const seenId = new Set([idOf(matched.c)]);
               for (const c of sorted) {
-                if (c.wordCount !== matched.wc || seenId.has(idOf(c))) continue;
-                if (fits(c)) { seenId.add(idOf(c)); (alts || (alts = [])).push(idOf(c)); }
+                if (c.wordCount !== wc || seenId.has(idOf(c))) continue;
+                const alt = matchAtToken(c);
+                if (alt && alt.start === start && alt.end === end) {
+                  seenId.add(idOf(c));
+                  (alts || (alts = [])).push(idOf(c));
+                }
               }
             }
-            results.push(Object.assign({
-              start: matched.start,
-              end: matched.end,
-              display: text.slice(matched.start, matched.end),
-              alts,
-            }, fieldsOf(matched.c)));
-            i += matched.wc;
+            results.push(Object.assign({ start, end, display, alts }, fieldsOf(matched.c)));
+            i += wc;
             continue;
           }
         }
